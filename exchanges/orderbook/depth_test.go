@@ -114,6 +114,60 @@ func TestRetrieve(t *testing.T) {
 	assert.True(t, ob.ChecksumStringRequired, "Should have correct ChecksumStringRequired")
 }
 
+func TestRetrieveLimited(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		limit      int
+		bids, asks int
+	}{
+		{name: "metadata only"},
+		{name: "best prices", limit: 1, bids: 1, asks: 1},
+		{name: "unequal sides", limit: 2, bids: 2, asks: 1},
+		{name: "beyond available levels", limit: 4, bids: 3, asks: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			depth := NewDepth(id)
+			source := Book{Bids: Levels{{Price: 3}, {Price: 2}, {Price: 1}}, Asks: Levels{{Price: 4}}, LastUpdated: time.Now(), LastPushed: time.Now(), LastUpdateID: 123, RestSnapshot: true}
+			require.NoError(t, depth.LoadSnapshot(&source), "depth must load")
+			got, err := depth.RetrieveLimited(tc.limit)
+			require.NoError(t, err, "snapshot must succeed")
+			full, err := depth.Retrieve()
+			require.NoError(t, err, "full snapshot must succeed")
+			assert.Len(t, got.Bids, tc.bids, "bid count should respect limit")
+			assert.Len(t, got.Asks, tc.asks, "ask count should respect limit")
+			for i := range got.Bids {
+				assert.Equal(t, source.Bids[i], got.Bids[i], "bid should retain price order")
+				got.Bids[i].Price = 99
+			}
+			for i := range got.Asks {
+				assert.Equal(t, source.Asks[i], got.Asks[i], "ask should retain price order")
+				got.Asks[i].Price = 99
+			}
+			got.Bids, got.Asks = nil, nil
+			full.Bids, full.Asks = nil, nil
+			assert.Equal(t, *full, got, "snapshot should retain all book metadata")
+			after, err := depth.Retrieve()
+			require.NoError(t, err, "depth must remain readable")
+			assert.Equal(t, source.Bids, after.Bids, "caller mutations should leave stored bids intact")
+			assert.Equal(t, source.Asks, after.Asks, "caller mutations should leave stored asks intact")
+		})
+	}
+	t.Run("negative limit", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewDepth(id).RetrieveLimited(-1)
+		assert.ErrorIs(t, err, errInvalidBookDepth, "negative limit should return invalid book depth")
+	})
+	t.Run("invalidated depth", func(t *testing.T) {
+		t.Parallel()
+		depth := NewDepth(id)
+		require.ErrorIs(t, depth.Invalidate(nil), ErrOrderbookInvalid, "invalidation must return the invalid book error")
+		_, err := depth.RetrieveLimited(0)
+		assert.ErrorIs(t, err, ErrOrderbookInvalid, "metadata read should report invalidation")
+	})
+}
+
 func TestTotalAmounts(t *testing.T) {
 	t.Parallel()
 	d := NewDepth(id)
