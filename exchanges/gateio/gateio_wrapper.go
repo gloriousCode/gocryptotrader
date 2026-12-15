@@ -237,7 +237,7 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 		Handler:               e.WsHandleSpotData,
 		Subscriber:            e.Subscribe,
 		Unsubscriber:          e.Unsubscribe,
-		GenerateSubscriptions: e.generateSubscriptionsSpot,
+		GenerateSubscriptions: func(context.Context) (subscription.List, error) { return e.generateSubscriptionsSpot() },
 		Connector:             e.WsConnectSpot,
 		Authenticate:          e.authenticateSpot,
 		MessageFilter:         asset.Spot,
@@ -257,8 +257,8 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 		},
 		Subscriber:   e.FuturesSubscribe,
 		Unsubscriber: e.FuturesUnsubscribe,
-		GenerateSubscriptions: func() (subscription.List, error) {
-			return e.GenerateFuturesDefaultSubscriptions(context.TODO(), asset.USDTMarginedFutures)
+		GenerateSubscriptions: func(ctx context.Context) (subscription.List, error) {
+			return e.GenerateFuturesDefaultSubscriptions(ctx, asset.USDTMarginedFutures)
 		},
 		Connector:     e.WsFuturesConnect,
 		Authenticate:  e.authenticateFutures,
@@ -280,8 +280,8 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 		},
 		Subscriber:   e.FuturesSubscribe,
 		Unsubscriber: e.FuturesUnsubscribe,
-		GenerateSubscriptions: func() (subscription.List, error) {
-			return e.GenerateFuturesDefaultSubscriptions(context.TODO(), asset.CoinMarginedFutures)
+		GenerateSubscriptions: func(ctx context.Context) (subscription.List, error) {
+			return e.GenerateFuturesDefaultSubscriptions(ctx, asset.CoinMarginedFutures)
 		},
 		Connector:     e.WsFuturesConnect,
 		MessageFilter: asset.CoinMarginedFutures,
@@ -301,11 +301,13 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 		Handler: func(ctx context.Context, conn websocket.Connection, incoming []byte) error {
 			return e.WsHandleFuturesData(ctx, conn, incoming, asset.DeliveryFutures)
 		},
-		Subscriber:            e.DeliveryFuturesSubscribe,
-		Unsubscriber:          e.DeliveryFuturesUnsubscribe,
-		GenerateSubscriptions: e.GenerateDeliveryFuturesDefaultSubscriptions,
-		Connector:             e.WsDeliveryFuturesConnect,
-		MessageFilter:         asset.DeliveryFutures,
+		Subscriber:   e.DeliveryFuturesSubscribe,
+		Unsubscriber: e.DeliveryFuturesUnsubscribe,
+		GenerateSubscriptions: func(context.Context) (subscription.List, error) {
+			return e.GenerateDeliveryFuturesDefaultSubscriptions()
+		},
+		Connector:     e.WsDeliveryFuturesConnect,
+		MessageFilter: asset.DeliveryFutures,
 	})
 	if err != nil {
 		return err
@@ -321,7 +323,7 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 		Handler:               e.WsHandleOptionsData,
 		Subscriber:            e.OptionsSubscribe,
 		Unsubscriber:          e.OptionsUnsubscribe,
-		GenerateSubscriptions: e.GenerateOptionsDefaultSubscriptions,
+		GenerateSubscriptions: func(context.Context) (subscription.List, error) { return e.GenerateOptionsDefaultSubscriptions() },
 		Connector:             e.WsOptionsConnect,
 		MessageFilter:         asset.Options,
 	})

@@ -472,8 +472,8 @@ func TestShippedConfigsMatchDefaultSubscriptions(t *testing.T) {
 			require.NoError(t, err, "shipped config must be readable")
 			var cfg config.Config
 			require.NoError(t, json.Unmarshal(data, &cfg), "shipped config must unmarshal")
-			exchangeConfig, err := cfg.GetExchangeConfig("GateIO")
-			require.NoError(t, err, "shipped config must contain GateIO")
+			exchangeConfig, err := cfg.GetExchangeConfig("Gate")
+			require.NoError(t, err, "shipped config must contain Gate")
 			require.NotNil(t, exchangeConfig.Features, "GateIO features must be configured")
 			got, err := json.Marshal(exchangeConfig.Features.Subscriptions)
 			require.NoError(t, err, "shipped subscriptions must marshal")

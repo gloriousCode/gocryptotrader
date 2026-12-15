@@ -100,7 +100,7 @@ func TestRecoverConnection(t *testing.T) {
 					}
 					return conn.Dial(ctx, dialer, http.Header{}, nil)
 				},
-				GenerateSubscriptions: func() (subscription.List, error) { return nil, nil },
+				GenerateSubscriptions: func(context.Context) (subscription.List, error) { return nil, nil },
 				Subscriber: func(ctx context.Context, conn Connection, subs subscription.List) error {
 					if attempts.Load() == 1 && tc.initialPartial {
 						if err := manager.AddSuccessfulSubscriptions(conn, subs[0]); err != nil {

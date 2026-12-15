@@ -340,6 +340,7 @@ func (m *Manager) GetActiveSubscriptions() subscription.List {
 func (m *Manager) checkSubscriptions(conn Connection, subs subscription.List) error {
 	var subscriptionStore *subscription.Store
 	var usedCapacity int
+	maxSubs := m.MaxSubscriptionsPerConnection
 	if ws, ok := m.managedWebsocket(conn); ok {
 		if ws.subscriptions == nil {
 			return fmt.Errorf("%w: Websocket.subscriptions", common.ErrNilPointer)
@@ -356,6 +357,7 @@ func (m *Manager) checkSubscriptions(conn Connection, subs subscription.List) er
 		}
 		subscriptionStore = ws.subscriptions
 		usedCapacity = connSubStore.Len()
+		maxSubs = m.maxSubscriptions(ws)
 	} else {
 		subscriptionStore = m.subscriptionStore(nil)
 		if subscriptionStore == nil {
@@ -364,12 +366,12 @@ func (m *Manager) checkSubscriptions(conn Connection, subs subscription.List) er
 		usedCapacity = subscriptionStore.Len()
 	}
 
-	if m.MaxSubscriptionsPerConnection > 0 && usedCapacity+len(subs) > m.MaxSubscriptionsPerConnection {
+	if maxSubs > 0 && usedCapacity+len(subs) > maxSubs {
 		return fmt.Errorf("%w: current subscriptions: %v, incoming subscriptions: %v, max subscriptions per connection: %v",
 			errSubscriptionsExceedsLimit,
 			usedCapacity,
 			len(subs),
-			m.MaxSubscriptionsPerConnection)
+			maxSubs)
 	}
 
 	for _, s := range subs {
@@ -410,24 +412,30 @@ func (m *Manager) flushChannels(ctx context.Context) error {
 	}
 
 	if !m.useMultiConnectionManagement {
-		newSubs, err := m.GenerateSubs()
+		newSubs, err := m.GenerateSubs(ctx)
 		if err != nil {
 			return err
 		}
 		return m.updateChannelSubscriptions(ctx, m.subscriptions, newSubs)
 	}
 
+	// A flush can connect a setup that a reconnect left without connections after an outage
+	defer m.reportConnectionsRestored(ctx)
+
 	var subscriptionError error
-	for _, ws := range m.snapshotConnectionManager() {
+	for i, ws := range m.snapshotConnectionManager() {
+		if err := ctx.Err(); err != nil {
+			return common.AppendError(subscriptionError, err)
+		}
 		if ws.setup.SubscriptionsNotRequired {
 			continue
 		}
 
-		newSubs, err := ws.setup.GenerateSubscriptions()
+		newSubs, err := ws.setup.GenerateSubscriptions(ctx)
 		var fatalErr error
 		subscriptionError, fatalErr = collectSubscriptionGenerationError(subscriptionError, err)
 		if fatalErr != nil {
-			return fatalErr
+			return common.AppendError(subscriptionError, fatalErr)
 		}
 
 		// Case if there is nothing to unsubscribe from and the connection is nil
@@ -436,7 +444,16 @@ func (m *Manager) flushChannels(ctx context.Context) error {
 		}
 
 		if err := m.scaleConnectionsToSubscriptions(ctx, ws, newSubs); err != nil {
-			return err
+			// A failed login must not stop later setups from flushing
+			if errors.Is(err, errFailedToAuthenticate) {
+				subscriptionError = common.AppendError(subscriptionError, err)
+				continue
+			}
+			if errors.Is(err, common.ErrFatal) {
+				return common.AppendError(subscriptionError, err)
+			}
+			subscriptionError = common.AppendError(subscriptionError, fmt.Errorf("subscription error on [conn:%d] [URL:%s]: %w ", i+1, ws.setup.URL, err))
+			continue
 		}
 	}
 	return subscriptionError
@@ -623,7 +640,7 @@ func (m *Manager) scaleConnectionsToSubscriptions(ctx context.Context, ws *webso
 		}
 
 		// Spawn new connections if there are still subscriptions left to process
-		for _, batch := range common.Batch(currentSubs, m.MaxSubscriptionsPerConnection) {
+		for _, batch := range common.Batch(currentSubs, m.maxSubscriptions(ws)) {
 			toConnect, err := m.absorbTrackableSubscriptionsAndValidate(ctx, ws, batch)
 			if err != nil {
 				return err
@@ -746,14 +763,16 @@ func (m *Manager) subscribeToConnection(ctx context.Context, conn Connection, su
 		return nil, fmt.Errorf("websocket connection %w", err)
 	}
 
+	ws, _ := m.managedWebsocket(conn)
+	maxSubs := m.maxSubscriptions(ws)
 	usedCap := store.Len()
-	if m.MaxSubscriptionsPerConnection > 0 && usedCap >= m.MaxSubscriptionsPerConnection {
+	if maxSubs > 0 && usedCap >= maxSubs {
 		return subs, nil // No capacity left for this connection
 	}
 
 	availableCap := len(subs)
-	if m.MaxSubscriptionsPerConnection > 0 {
-		availableCap = m.MaxSubscriptionsPerConnection - usedCap
+	if maxSubs > 0 {
+		availableCap = maxSubs - usedCap
 	}
 
 	if availableCap > len(subs) {

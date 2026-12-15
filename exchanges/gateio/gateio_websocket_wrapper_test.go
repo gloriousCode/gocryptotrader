@@ -33,8 +33,9 @@ func loadGateioExchangeConfig(t *testing.T, exchangeName string) *config.Exchang
 	cfg := &config.Config{}
 	require.NoError(t, cfg.LoadConfig(filepath.Join(root, "testdata", "configtest.json"), true))
 
-	exchCfg, err := cfg.GetExchangeConfig(exchangeName)
+	exchCfg, err := cfg.GetExchangeConfig("Gate")
 	require.NoError(t, err)
+	exchCfg.Name = exchangeName
 	exchCfg.Features.Subscriptions = subscription.List{}
 	exchCfg.WebsocketTrafficTimeout = time.Hour
 	exchCfg.ConnectionMonitorDelay = time.Hour
@@ -71,7 +72,7 @@ func connectGateioWithMockedWebsocket(t *testing.T, wsHandler mockws.WsMockFunc)
 			Unsubscriber: func(context.Context, websocket.Connection, subscription.List) error {
 				return nil
 			},
-			GenerateSubscriptions: func() (subscription.List, error) { return subscription.List{}, nil },
+			GenerateSubscriptions: func(context.Context) (subscription.List, error) { return subscription.List{}, nil },
 			Handler: func(_ context.Context, conn websocket.Connection, incoming []byte) error {
 				var m struct {
 					RequestID string `json:"request_id"`
