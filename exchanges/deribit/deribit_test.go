@@ -132,9 +132,12 @@ func instantiateTradablePairs() {
 
 func TestUpdateTicker(t *testing.T) {
 	t.Parallel()
+	requester := e.Requester
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
 	e.Name = t.Name()
+	// Deribit limits ticker requests per IP address, so this instance shares the package instance's rate limits
+	require.NoError(t, e.SetRequester(requester), "SetRequester must not error")
 	_, err := e.UpdateTicker(t.Context(), currency.Pair{}, asset.Margin)
 	require.ErrorIs(t, err, asset.ErrNotSupported)
 
@@ -479,10 +482,9 @@ func TestHistoricalVolatilityDataUnmarshalJSON(t *testing.T) {
 	err := json.Unmarshal(data, &targets)
 	require.NoError(t, err)
 	require.Len(t, targets, 21)
-	assert.Equal(t, HistoricalVolatilityData{
-		Timestamp: types.Time(time.UnixMilli(1746532800000)),
-		Value:     33.926694663144644,
-	}, targets[0])
+	assert.Equal(t, types.Time(time.UnixMilli(1746532800000)), targets[0].Timestamp)
+	assert.Equal(t, 33.926694663144644, targets[0].Value.Float64())
+	assert.Equal(t, "33.926694663144644", targets[0].Value.String())
 }
 
 func TestGetHistoricalVolatility(t *testing.T) {
@@ -589,12 +591,21 @@ func TestWSRetrieveInstrumentsData(t *testing.T) {
 	assert.NotNil(t, result)
 }
 
+// skipIfSwitchedOff skips a live test whose method Deribit refuses with method_switched_off_by_admin (13025)
+func skipIfSwitchedOff(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && strings.Contains(err.Error(), "method_switched_off_by_admin") {
+		t.Skip("Deribit has temporarily switched off this method")
+	}
+}
+
 func TestGetLastSettlementsByCurrency(t *testing.T) {
 	t.Parallel()
 	_, err := e.GetLastSettlementsByCurrency(t.Context(), currency.EMPTYCODE, "delivery", "5", 0, time.Now().Add(-time.Hour))
 	require.ErrorIs(t, err, currency.ErrCurrencyCodeEmpty)
 
 	result, err := e.GetLastSettlementsByCurrency(t.Context(), currency.BTC, "delivery", "5", 0, time.Now().Add(-time.Hour))
+	skipIfSwitchedOff(t, err)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 }
@@ -605,6 +616,7 @@ func TestWSRetrieveLastSettlementsByCurrency(t *testing.T) {
 	require.ErrorIs(t, err, currency.ErrCurrencyCodeEmpty)
 
 	result, err := e.WSRetrieveLastSettlementsByCurrency(t.Context(), currency.BTC, "delivery", "5", 0, time.Now().Add(-time.Hour))
+	skipIfSwitchedOff(t, err)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 }
@@ -615,6 +627,7 @@ func TestWSRetrieveLastSettlementsByInstrument(t *testing.T) {
 	require.ErrorIs(t, err, errInvalidInstrumentName)
 
 	result, err := e.WSRetrieveLastSettlementsByInstrument(t.Context(), formatFuturesTradablePair(futuresTradablePair), "settlement", "5", 0, time.Now().Add(-2*time.Hour))
+	skipIfSwitchedOff(t, err)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 }
@@ -625,6 +638,7 @@ func TestGetLastSettlementsByInstrument(t *testing.T) {
 	require.ErrorIs(t, err, errInvalidInstrumentName)
 
 	result, err := e.GetLastSettlementsByInstrument(t.Context(), formatFuturesTradablePair(futuresTradablePair), "settlement", "5", 0, time.Now().Add(-2*time.Hour))
+	skipIfSwitchedOff(t, err)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 }
@@ -4022,7 +4036,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
 
 	e.Websocket.SetCanUseAuthenticatedEndpoints(true)
-	subs, err := e.generateSubscriptions()
+	subs, err := e.generateSubscriptions(t.Context())
 	require.NoError(t, err)
 	exp := subscription.List{}
 	for _, s := range e.Features.Subscriptions {
@@ -4037,7 +4051,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 			if isSymbolChannel(s) {
 				for i, p := range pairs {
 					s := s.Clone() //nolint:govet // Intentional lexical scope shadow
-					s.QualifiedChannel = channelName(s) + "." + p.String()
+					s.QualifiedChannel = channelName(s) + "." + formatPairString(a, p)
 					if s.Interval != 0 {
 						s.QualifiedChannel += "." + channelInterval(s)
 					}
@@ -4547,9 +4561,8 @@ func TestWSRetrieveCombos(t *testing.T) {
 func TestGetLatestFundingRates(t *testing.T) {
 	t.Parallel()
 	_, err := e.GetLatestFundingRates(t.Context(), &fundingrate.LatestRateRequest{
-		Asset:                asset.USDTMarginedFutures,
-		Pair:                 currency.NewBTCUSDT(),
-		IncludePredictedRate: true,
+		Asset: asset.USDTMarginedFutures,
+		Pair:  currency.NewBTCUSDT(),
 	})
 	require.ErrorIs(t, err, asset.ErrNotSupported)
 	result, err := e.GetLatestFundingRates(t.Context(), &fundingrate.LatestRateRequest{

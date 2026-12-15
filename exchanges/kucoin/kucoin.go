@@ -1069,8 +1069,8 @@ func (e *Exchange) GetRecentFills(ctx context.Context) ([]Fill, error) {
 
 // PostStopOrder used to place two types of stop orders: limit and market
 func (e *Exchange) PostStopOrder(ctx context.Context, clientOID, side, symbol, orderType, remark, stop, stp,
-	tradeType, timeInForce string, size, price, stopPrice, cancelAfter,
-	funds float64, postOnly bool,
+	tradeType, timeInForce string, size, price, stopPrice, cancelAfter, visibleSize,
+	funds float64, postOnly, hidden, iceberg bool,
 ) (string, error) {
 	if clientOID == "" {
 		return "", order.ErrClientOrderIDMustBeSet
@@ -1119,6 +1119,11 @@ func (e *Exchange) PostStopOrder(ctx context.Context, clientOID, side, symbol, o
 			arg["cancelAfter"] = strconv.FormatFloat(cancelAfter, 'f', -1, 64)
 		}
 		arg["postOnly"] = postOnly
+		arg["hidden"] = hidden
+		arg["iceberg"] = iceberg
+		if visibleSize > 0 {
+			arg["visibleSize"] = strconv.FormatFloat(visibleSize, 'f', -1, 64)
+		}
 	case order.Market.Lower():
 		switch {
 		case size > 0:
@@ -1790,12 +1795,13 @@ func populateParams(ccy currency.Code, direction, bizType string, lastID, limit 
 // bizType possible values: 'DEPOSIT' -deposit, 'WITHDRAW' -withdraw, 'TRANSFER' -transfer, 'SUB_TRANSFER' -subaccount transfer,'TRADE_EXCHANGE' -trade, 'MARGIN_EXCHANGE' -margin trade, 'KUCOIN_BONUS' -bonus
 func (e *Exchange) GetAccountLedgers(ctx context.Context, ccy currency.Code, direction, bizType string, startAt, endAt time.Time) (*AccountLedgerResponse, error) {
 	params := populateParams(ccy, direction, bizType, 0, 0, time.Time{}, time.Time{})
-	if !startAt.IsZero() && !endAt.IsZero() {
-		err := common.StartEndTimeCheck(startAt, endAt)
-		if err != nil {
-			return nil, err
-		}
+	if err := common.StartEndTimeCheckSkipZero(startAt, endAt); err != nil {
+		return nil, err
+	}
+	if !startAt.IsZero() {
 		params.Set("startAt", strconv.FormatInt(startAt.UnixMilli(), 10))
+	}
+	if !endAt.IsZero() {
 		params.Set("endAt", strconv.FormatInt(endAt.UnixMilli(), 10))
 	}
 	var resp *AccountLedgerResponse
@@ -1828,12 +1834,13 @@ func (e *Exchange) GetFuturesAccountLedgers(ctx context.Context, ccy currency.Co
 	if forward {
 		params.Set("forward", "true")
 	}
-	if !startAt.IsZero() && !endAt.IsZero() {
-		err := common.StartEndTimeCheck(startAt, endAt)
-		if err != nil {
-			return nil, err
-		}
+	if err := common.StartEndTimeCheckSkipZero(startAt, endAt); err != nil {
+		return nil, err
+	}
+	if !startAt.IsZero() {
 		params.Set("startAt", strconv.FormatInt(startAt.UnixMilli(), 10))
+	}
+	if !endAt.IsZero() {
 		params.Set("endAt", strconv.FormatInt(endAt.UnixMilli(), 10))
 	}
 	if offset != 0 {
@@ -2299,7 +2306,7 @@ func (e *Exchange) GetInterestRate(ctx context.Context, ccy currency.Code) ([]In
 		return nil, currency.ErrCurrencyCodeEmpty
 	}
 	var resp []InterestRate
-	return resp, e.SendAuthHTTPRequest(ctx, exchange.RestSpot, interestRateEPL, http.MethodGet, "/v3/project/marketInterestRate?currency="+ccy.String(), nil, &resp)
+	return resp, e.SendHTTPRequest(ctx, exchange.RestSpot, interestRateEPL, "/v3/project/marketInterestRate?currency="+ccy.String(), &resp)
 }
 
 // MarginLendingSubscription retrieves margin lending subscription information.

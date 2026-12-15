@@ -242,7 +242,7 @@ func (e *Exchange) wsProcessUser(ctx context.Context, resp *StandardWebsocketRes
 				return err
 			}
 			price := wsUser[i].Orders[j].AveragePrice
-			if wsUser[i].Orders[j].LimitPrice != 0 {
+			if wsUser[i].Orders[j].LimitPrice.Float64() != 0 {
 				price = wsUser[i].Orders[j].LimitPrice
 			}
 			var assetType asset.Item
@@ -414,7 +414,7 @@ func (e *Exchange) ProcessUpdate(ctx context.Context, update *WebsocketOrderbook
 }
 
 // generateSubscriptions adds default subscriptions to websocket to be handled by ManageSubscriptions()
-func (e *Exchange) generateSubscriptions() (subscription.List, error) {
+func (e *Exchange) generateSubscriptions(_ context.Context) (subscription.List, error) {
 	return e.Features.Subscriptions.ExpandTemplates(e)
 }
 

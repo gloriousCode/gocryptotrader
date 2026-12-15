@@ -1,9 +1,13 @@
 package btcmarkets
 
 import (
+	"context"
 	"encoding/base64"
+	"io"
 	"log"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,13 +15,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
+	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/orderbook"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	testsubs "github.com/thrasher-corp/gocryptotrader/internal/testing/subscriptions"
@@ -183,6 +190,24 @@ func TestGetTradeByID(t *testing.T) {
 
 func TestSubmitOrder(t *testing.T) {
 	t.Parallel()
+	t.Run("client order identifier on the wire", func(t *testing.T) {
+		t.Parallel()
+		client := &http.Client{Transport: clientOrderIDTransport{t: t}}
+
+		h := new(Exchange)
+		require.NoError(t, testexch.Setup(h), "exchange must initialise")
+		h.SkipAuthCheck = true
+		h.SetCredentials(&accounts.Credentials{Key: "key", Secret: "c2VjcmV0", ClientID: "account"})
+		require.NoError(t, h.SetHTTPClient(client), "mock HTTP client must install")
+		require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), "http://unused.invalid"), "mock endpoint must install")
+
+		submission := &order.Submit{Exchange: h.Name, Pair: currency.NewPair(currency.BTC, currency.AUD), AssetType: asset.Spot, Side: order.Buy, Type: order.Limit, Price: 100, Amount: 1, ClientID: "account", ClientOrderID: "4242"}
+		response, err := h.SubmitOrder(t.Context(), submission)
+		require.NoError(t, err, "order must accept the dedicated client order ID")
+		assert.Equal(t, "4242", response.ClientOrderID, "response should retain the client order ID")
+		assert.Equal(t, "account", submission.ClientID, "submission should retain its account identifier")
+	})
+
 	_, err := e.SubmitOrder(t.Context(), &order.Submit{
 		Exchange:    e.Name,
 		Price:       100,
@@ -226,6 +251,18 @@ func TestSubmitOrder(t *testing.T) {
 
 func TestNewOrder(t *testing.T) {
 	t.Parallel()
+	t.Run("decoded response", func(t *testing.T) {
+		t.Parallel()
+		h := new(Exchange)
+		require.NoError(t, testexch.Setup(h), "exchange must initialise")
+		h.SkipAuthCheck = true
+		h.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
+		require.NoError(t, h.SetHTTPClient(&http.Client{Transport: clientOrderIDTransport{t: t}}), "mock client must install")
+		response, err := h.NewOrder(t.Context(), 100, 1, 0, 0, "BTC-AUD", limit, bidSide, "", "", "4242", false)
+		require.NoError(t, err, "successful order must decode")
+		assert.Equal(t, "server-order", response.OrderID, "decoded order ID should be returned after the request finishes")
+	})
+
 	sharedtestvalues.SkipTestIfCredentialsUnset(t, e, canManipulateRealOrders)
 	_, err := e.NewOrder(t.Context(), 100, 1, 0, 0, spotTestPair.String(), limit, bidSide, "", "", "", true)
 	assert.NoError(t, err, "NewOrder should not error")
@@ -510,9 +547,36 @@ func TestWsTicker(t *testing.T) {
     "volume24h": "299.12936654",
     "messageType": "tick"
   }`)
-	err := e.wsHandleData(t.Context(), pressXToJSON)
-	if err != nil {
-		t.Error(err)
+	// Run in order so the invalid update is checked against the valid BTC-AUD ticker already in the shared store.
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		invalid bool
+	}{
+		{name: "stores ticker before relay", payload: pressXToJSON},
+		{name: "rejects invalid ticker without relay", payload: []byte(strings.ReplaceAll(string(pressXToJSON), "7309.12", "7326.88")), invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := new(Exchange)
+			require.NoError(t, testexch.Setup(ex), "exchange must initialise")
+			err := ex.wsHandleData(t.Context(), nil, tc.payload)
+			if tc.invalid {
+				require.ErrorIs(t, err, ticker.ErrBidEqualsAsk, "crossed ticker must fail processing")
+				assert.Empty(t, ex.Websocket.DataHandler.C, "invalid ticker should not be relayed")
+				return
+			}
+			require.NoError(t, err, "valid ticker must be processed")
+			select {
+			case data := <-ex.Websocket.DataHandler.C:
+				relayed, ok := data.Data.(*ticker.Price)
+				require.True(t, ok, "relay must receive a ticker")
+				stored, err := ticker.GetTicker(ex.Name, spotTestPair, asset.Spot)
+				require.NoError(t, err, "ticker must already exist in the shared store when relayed")
+				assert.Equal(t, stored.Last, relayed.Last, "relay should match the processed ticker")
+			default:
+				t.Fatal("valid ticker must be relayed")
+			}
+		})
 	}
 }
 
@@ -521,7 +585,7 @@ func TestWSTrade(t *testing.T) {
 
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
-	fErrs := testexch.FixtureToDataHandlerWithErrors(t, "testdata/wsAllTrades.jsonl", e.wsHandleData)
+	fErrs := testexch.FixtureToDataHandlerWithErrors(t, "testdata/wsAllTrades.jsonl", func(ctx context.Context, raw []byte) error { return e.wsHandleData(ctx, nil, raw) })
 	require.Equal(t, 2, len(fErrs), "Must get correct number of errors from wsHandleData")
 	assert.ErrorIs(t, fErrs[0].Err, order.ErrSideIsInvalid, "Side.UnmarshalJSON errors should propagate correctly")
 	assert.ErrorContains(t, fErrs[0].Err, "WRONG", "Side.UnmarshalJSON errors should propagate correctly")
@@ -577,7 +641,7 @@ func TestWsFundChange(t *testing.T) {
   "fee": "0",
   "messageType": "fundChange"
 }`)
-	err := e.wsHandleData(t.Context(), pressXToJSON)
+	err := e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -599,7 +663,7 @@ func TestWsOrderbookUpdate(t *testing.T) {
           [ "101", "6.32", 2 ] ],
       "messageType": "orderbookUpdate"
   }`)
-	err := e.wsHandleData(t.Context(), pressXToJSON)
+	err := e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -612,10 +676,80 @@ func TestWsOrderbookUpdate(t *testing.T) {
     "messageType": "orderbookUpdate",
 	"checksum": "2513007604"
   }`)
-	err = e.wsHandleData(t.Context(), pressXToJSON)
+	err = e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
+
+	// These cases share their serial parent with the package exchange.
+	pair := currency.NewPairWithDelimiter("LTC", "AUD", currency.DashDelimiter)
+	snapshot := []byte(`{"marketId":"LTC-AUD","snapshot":true,"timestamp":"2020-01-08T19:47:13.986Z","snapshotId":1578512833978000,"bids":[["99.57","0.55",1]],"asks":[["100","3.79",3]],"messageType":"orderbookUpdate"}`)
+	update := []byte(`{"marketId":"LTC-AUD","timestamp":"2020-01-08T19:47:24.054Z","snapshotId":1578512844045000,"bids":[["99.81","1.2",1]],"asks":[],"messageType":"orderbookUpdate","checksum":"1"}`)
+	restore := []byte(`{"marketId":"LTC-AUD","snapshot":true,"timestamp":"2020-01-08T19:47:25.000Z","snapshotId":1578512845000000,"bids":[["99.6","0.5",1]],"asks":[["100","3.79",3]],"messageType":"orderbookUpdate"}`)
+	for _, tc := range []struct {
+		side   string
+		update []byte
+	}{
+		{side: "bid", update: update},
+		{side: "ask", update: []byte(`{"marketId":"LTC-AUD","timestamp":"2020-01-08T19:47:24.054Z","snapshotId":1578512844045000,"bids":[],"asks":[["100.5","1.2",1]],"messageType":"orderbookUpdate","checksum":"1"}`)},
+	} {
+		t.Run("invalid "+tc.side+" update refreshes the pair on its connection", func(t *testing.T) {
+			ex := new(Exchange)
+			require.NoError(t, testexch.Setup(ex), "exchange setup must succeed")
+			ex.Name = t.Name()
+			conn := newSubscriptionConnection(t, ex)
+			require.NoError(t, conn.Subscriptions().Add(&subscription.Subscription{Channel: subscription.OrderbookChannel, QualifiedChannel: wsOrderbookUpdate, Asset: asset.Spot, Pairs: currency.Pairs{spotTestPair, pair}}), "connection must hold the grouped order book")
+			require.NoError(t, conn.Subscriptions().Add(&subscription.Subscription{Channel: subscription.TickerChannel, QualifiedChannel: tick, Asset: asset.Spot, Pairs: currency.Pairs{pair}}), "connection must hold the pair's ticker")
+			require.NoError(t, ex.wsHandleData(t.Context(), conn, snapshot), "snapshot must load")
+			require.ErrorIs(t, ex.wsHandleData(t.Context(), conn, tc.update), orderbook.ErrOrderbookInvalid, "checksum mismatch must invalidate the book")
+			require.Len(t, conn.messages, 2, "refresh must remove and re-add the pair")
+			assert.Equal(t, removeSubscription, conn.messages[0].MessageType, "refresh should remove the pair first")
+			assert.Equal(t, addSubscription, conn.messages[1].MessageType, "refresh should then re-add the pair")
+			for _, msg := range conn.messages {
+				assert.Equal(t, clientType, msg.ClientType, "refresh should send the API client type")
+				assert.Equal(t, []string{wsOrderbookUpdate}, msg.Channels, "refresh should target the order book channel")
+				assert.Equal(t, []string{pair.String()}, msg.MarketIDs, "refresh should target the invalid pair")
+			}
+			require.NoError(t, ex.wsHandleData(t.Context(), conn, restore), "later snapshot must load after the refresh")
+			book, err := ex.Websocket.Orderbook.GetOrderbook(pair, asset.Spot)
+			require.NoError(t, err, "later snapshot must restore the book")
+			assert.Equal(t, int64(1578512845000000), book.LastUpdateID, "restored book should carry the later snapshot's ID")
+			require.NotEmpty(t, book.Bids, "restored book must hold bids")
+			assert.Equal(t, 99.6, book.Bids[0].Price, "restored book should hold the later snapshot's best bid")
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		failOnSend int
+	}{
+		{name: "failed removal is reported", failOnSend: 1},
+		{name: "failed re-add is reported", failOnSend: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := new(Exchange)
+			require.NoError(t, testexch.Setup(ex), "exchange setup must succeed")
+			ex.Name = t.Name()
+			conn := newSubscriptionConnection(t, ex)
+			require.NoError(t, ex.wsHandleData(t.Context(), conn, snapshot), "snapshot must load")
+			conn.sendErrors = map[int]error{tc.failOnSend: io.ErrClosedPipe}
+			assert.ErrorIs(t, ex.wsHandleData(t.Context(), conn, update), io.ErrClosedPipe, "failed refresh should be reported")
+		})
+	}
+	t.Run("full relay does not refresh a loaded book", func(t *testing.T) {
+		ex := new(Exchange)
+		require.NoError(t, testexch.Setup(ex), "exchange setup must succeed")
+		ex.Name = t.Name()
+		for range cap(ex.Websocket.DataHandler.C) {
+			require.NoError(t, ex.Websocket.DataHandler.Send(t.Context(), nil), "prefilling the relay must not error")
+		}
+		conn := newSubscriptionConnection(t, ex)
+		err := ex.wsHandleData(t.Context(), conn, snapshot)
+		assert.Error(t, err, "full relay should be reported")
+		assert.NotErrorIs(t, err, orderbook.ErrOrderbookInvalid, "full relay should leave the book valid")
+		assert.Empty(t, conn.messages, "a loaded book should not be refreshed")
+		_, err = ex.Websocket.Orderbook.GetOrderbook(pair, asset.Spot)
+		assert.NoError(t, err, "loaded book should stay readable")
+	})
 }
 
 func TestWsHeartbeats(t *testing.T) {
@@ -624,7 +758,7 @@ func TestWsHeartbeats(t *testing.T) {
   "code": 3,
   "message": "invalid channel names"
 }`)
-	err := e.wsHandleData(t.Context(), pressXToJSON)
+	err := e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err == nil {
 		t.Error("expected error")
 	}
@@ -634,7 +768,7 @@ func TestWsHeartbeats(t *testing.T) {
 "code": 3,
 "message": "invalid marketIds"
 }`)
-	err = e.wsHandleData(t.Context(), pressXToJSON)
+	err = e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err == nil {
 		t.Error("expected error")
 	}
@@ -644,7 +778,7 @@ func TestWsHeartbeats(t *testing.T) {
 "code": 1,
 "message": "authentication failed. invalid key"
 }`)
-	err = e.wsHandleData(t.Context(), pressXToJSON)
+	err = e.wsHandleData(t.Context(), nil, pressXToJSON)
 	if err == nil {
 		t.Error("expected error")
 	}
@@ -667,7 +801,7 @@ func TestWsOrders(t *testing.T) {
     "timestamp": "2019-04-08T20:41:19.339Z",
     "messageType": "orderChange"
   }`)
-	err := e.wsHandleData(ctx, pressXToJSON)
+	err := e.wsHandleData(ctx, nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -690,7 +824,7 @@ func TestWsOrders(t *testing.T) {
     "timestamp": "2019-04-08T20:50:39.658Z",
     "messageType": "orderChange"
   }`)
-	err = e.wsHandleData(ctx, pressXToJSON)
+	err = e.wsHandleData(ctx, nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -707,7 +841,7 @@ func TestWsOrders(t *testing.T) {
     "timestamp": "2019-04-08T20:41:41.857Z",
     "messageType": "orderChange"
   }`)
-	err = e.wsHandleData(ctx, pressXToJSON)
+	err = e.wsHandleData(ctx, nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -730,7 +864,7 @@ func TestWsOrders(t *testing.T) {
 	"timestamp": "2019-04-08T20:41:41.857Z",
     "messageType": "orderChange"
   }`)
-	err = e.wsHandleData(ctx, pressXToJSON)
+	err = e.wsHandleData(ctx, nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -747,7 +881,7 @@ func TestWsOrders(t *testing.T) {
     "timestamp": "2019-04-08T20:41:41.857Z",
     "messageType": "orderChange"
   }`)
-	err = e.wsHandleData(ctx, pressXToJSON)
+	err = e.wsHandleData(ctx, nil, pressXToJSON)
 	if err != nil {
 		t.Error(err)
 	}
@@ -1021,7 +1155,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, p, true))
 	e.Websocket.SetCanUseAuthenticatedEndpoints(true)
 	require.True(t, e.Websocket.CanUseAuthenticatedEndpoints(), "CanUseAuthenticatedEndpoints must return true")
-	subs, err := e.generateSubscriptions()
+	subs, err := e.generateSubscriptions(t.Context())
 	require.NoError(t, err, "generateSubscriptions must not error")
 	pairs, err := e.GetEnabledPairs(asset.Spot)
 	require.NoError(t, err, "GetEnabledPairs must not error")
@@ -1041,4 +1175,15 @@ func TestGenerateSubscriptions(t *testing.T) {
 		func() { channelName(&subscription.Subscription{Channel: "wibble"}) },
 		"should panic on invalid channel",
 	)
+}
+
+// clientOrderIDTransport captures requests in-process because the legacy sender hardcodes its URL.
+type clientOrderIDTransport struct{ t *testing.T }
+
+func (c clientOrderIDTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.t.Helper()
+	var payload map[string]any
+	require.NoError(c.t, json.NewDecoder(r.Body).Decode(&payload), "order payload must decode")
+	assert.Equal(c.t, "4242", payload["clientOrderID"], "dedicated client order ID should reach BTC Markets")
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"orderId":"server-order"}`)), Request: r}, nil
 }

@@ -441,7 +441,7 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 	}
 
 	r, err := e.CreateOrder(ctx,
-		s.ClientID, 0.0,
+		s.ClientOrderID, 0.0,
 		false,
 		s.Price,
 		s.Side.String(),
@@ -1115,9 +1115,6 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 	}
 	if r.Asset != asset.Futures {
 		return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, r.Asset)
-	}
-	if r.IncludePredictedRate {
-		return nil, fmt.Errorf("%w IncludePredictedRate", common.ErrFunctionNotSupported)
 	}
 
 	format, err := e.GetPairFormat(r.Asset, true)

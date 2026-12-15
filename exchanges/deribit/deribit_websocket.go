@@ -115,7 +115,7 @@ func (e *Exchange) WsConnect() error {
 	}
 	e.Websocket.Wg.Add(1)
 	go e.wsReadData(ctx)
-	go e.wsStartHeartbeat(ctx)
+	e.Websocket.Wg.Go(func() { e.wsStartHeartbeat(ctx) })
 	if e.Websocket.CanUseAuthenticatedEndpoints() {
 		if err := e.wsLogin(ctx); err != nil {
 			log.Errorf(log.ExchangeSys, "%v - authentication failed: %v\n", e.Name, err)
@@ -879,7 +879,7 @@ func (e *Exchange) processOrderbook(ctx context.Context, respRaw []byte, channel
 }
 
 // generateSubscriptions returns a list of configured subscriptions
-func (e *Exchange) generateSubscriptions() (subscription.List, error) {
+func (e *Exchange) generateSubscriptions(_ context.Context) (subscription.List, error) {
 	return e.Features.Subscriptions.ExpandTemplates(e)
 }
 

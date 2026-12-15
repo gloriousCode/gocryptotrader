@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -79,8 +80,48 @@ func TestUpdateTradablePairs(t *testing.T) {
 }
 
 func TestFetchFundingHistory(t *testing.T) {
-	_, err := e.FetchFundingHistory(t.Context(), "")
-	assert.NoError(t, err, "FetchFundingHistory should not error")
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		symbol    string
+		wantQuery string
+	}{
+		{name: "without symbol"},
+		{name: "with symbol", symbol: "BTC-PERP", wantQuery: "symbol=BTC-PERP"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("mocked", func(t *testing.T) {
+				t.Parallel()
+
+				ex := new(Exchange)
+				require.NoError(t, testexch.Setup(ex), "Test exchange Setup must not error")
+
+				server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodGet, r.Method, "FetchFundingHistory should use GET")
+					assert.Equal(t, "/futures/api/v2.1/funding_history", r.URL.Path, "FetchFundingHistory should request the funding history path")
+					assert.Equal(t, tt.wantQuery, r.URL.RawQuery, "FetchFundingHistory should send the correct query")
+					_, err := io.WriteString(w, `{}`)
+					assert.NoError(t, err, "writing mock response should not error")
+				}))
+				require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
+				require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+
+				_, err := ex.FetchFundingHistory(t.Context(), tt.symbol)
+				require.NoErrorf(t, err, "FetchFundingHistory must not error for symbol %q", tt.symbol)
+			})
+
+			t.Run("live", func(t *testing.T) {
+				t.Parallel()
+
+				result, err := e.FetchFundingHistory(t.Context(), tt.symbol)
+				require.NoErrorf(t, err, "FetchFundingHistory must not error for symbol %q", tt.symbol)
+				assert.NotEmptyf(t, result, "FetchFundingHistory should return funding history for symbol %q", tt.symbol)
+			})
+		})
+	}
 }
 
 func TestGetMarketsSummary(t *testing.T) {
@@ -595,6 +636,32 @@ func TestGetFee(t *testing.T) {
 
 func TestSubmitOrder(t *testing.T) {
 	t.Parallel()
+	t.Run("client order identifier on the wire", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload map[string]any
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload), "order payload should decode") {
+				return
+			}
+			assert.Equal(t, "4242", payload["clOrderID"], "dedicated client order ID should reach the exchange")
+			_, err := w.Write([]byte(`[{"orderID":"server-order"}]`))
+			assert.NoError(t, err, "mock response should write")
+		}))
+		t.Cleanup(server.Close)
+		h := new(Exchange)
+		require.NoError(t, testexch.Setup(h), "exchange must initialise")
+		h.SkipAuthCheck = true
+		h.SetCredentials(&accounts.Credentials{Key: "key", Secret: "c2VjcmV0", ClientID: "account"})
+		require.NoError(t, h.SetHTTPClient(server.Client()), "mock HTTP client must install")
+		require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "mock endpoint must install")
+
+		submission := &order.Submit{Exchange: h.Name, Pair: currency.NewBTCUSD(), AssetType: asset.Spot, Side: order.Buy, Type: order.Limit, Price: 100, Amount: 1, ClientID: "account", ClientOrderID: "4242"}
+		response, err := h.SubmitOrder(t.Context(), submission)
+		require.NoError(t, err, "order must accept the dedicated client order ID")
+		assert.Equal(t, "4242", response.ClientOrderID, "response should retain the client order ID")
+		assert.Equal(t, "account", submission.ClientID, "submission should retain its account identifier")
+	})
+
 	sharedtestvalues.SkipTestIfCredentialsUnset(t, e, canManipulateRealOrders)
 
 	orderSubmission := &order.Submit{
@@ -866,9 +933,8 @@ func TestGetFuturesContractDetails(t *testing.T) {
 func TestGetLatestFundingRates(t *testing.T) {
 	t.Parallel()
 	_, err := e.GetLatestFundingRates(t.Context(), &fundingrate.LatestRateRequest{
-		Asset:                asset.USDTMarginedFutures,
-		Pair:                 currency.NewBTCUSDT(),
-		IncludePredictedRate: true,
+		Asset: asset.USDTMarginedFutures,
+		Pair:  currency.NewBTCUSDT(),
 	})
 	assert.ErrorIs(t, err, asset.ErrNotSupported, "GetLatestFundingRates should error on Margin")
 
@@ -1012,7 +1078,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 	}
 
 	e.Websocket.SetCanUseAuthenticatedEndpoints(true)
-	subs, err := e.generateSubscriptions()
+	subs, err := e.generateSubscriptions(t.Context())
 	require.NoError(t, err, "generateSubscriptions must not error")
 	testsubs.EqualLists(t, exp, subs)
 

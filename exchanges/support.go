@@ -26,10 +26,11 @@ var Exchanges = []string{
 	"coinbase",
 	"coinut",
 	"deribit",
-	"gateio",
+	"gate",
+	"gateio", // futures-mon uses the original adapter and persisted market identities.
 	"gemini",
 	"hitbtc",
-	"huobi",
+	"htx",
 	"kraken",
 	"kucoin",
 	"lbank",

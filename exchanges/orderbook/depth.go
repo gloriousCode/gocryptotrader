@@ -3,6 +3,7 @@ package orderbook
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 	"uuid"
@@ -61,17 +62,27 @@ func (d *Depth) Publish() {
 	}
 }
 
-// Retrieve returns a snapshot of the orderbook
-// spread
+// Retrieve returns an owned snapshot of the full orderbook.
 func (d *Depth) Retrieve() (*Book, error) {
+	book, err := d.RetrieveLimited(math.MaxInt)
+	if err != nil {
+		return nil, err
+	}
+	return &book, nil
+}
+
+// RetrieveLimited copies metadata and at most limit levels per side under the same
+// read lock. A limit of zero reads only metadata, including validity and sequence.
+func (d *Depth) RetrieveLimited(limit int) (Book, error) {
+	if limit < 0 {
+		return Book{}, errInvalidBookDepth
+	}
 	d.m.RLock()
 	defer d.m.RUnlock()
 	if d.validationError != nil {
-		return nil, d.validationError
+		return Book{}, d.validationError
 	}
-	return &Book{
-		Bids:                   d.bidLevels.retrieve(0),
-		Asks:                   d.askLevels.retrieve(0),
+	book := Book{
 		Exchange:               d.exchange,
 		Asset:                  d.asset,
 		Pair:                   d.pair,
@@ -86,7 +97,12 @@ func (d *Depth) Retrieve() (*Book, error) {
 		ChecksumStringRequired: d.checksumStringRequired,
 		RestSnapshot:           d.restSnapshot,
 		IDAlignment:            d.idAligned,
-	}, nil
+	}
+	if limit > 0 {
+		book.Bids = d.bidLevels.retrieve(limit)
+		book.Asks = d.askLevels.retrieve(limit)
+	}
+	return book, nil
 }
 
 // LoadSnapshot flushes the bids and asks with a snapshot
